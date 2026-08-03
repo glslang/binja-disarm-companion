@@ -1,0 +1,16 @@
+{
+    "pluginmetadataversion": 2,
+    "name": "DISARM Companion",
+    "type": ["helper", "ui"],
+    "api": ["rust"],
+    "description": "Import symbols and discovered function starts from DISARM companion files.",
+    "longdescription": "DISARM Companion imports the result of DISARM matcher analysis into ARM, Thumb, and AArch64 BinaryViews. Matcher-derived code and data names become user symbols, discovered function starts are created without placeholder labels, and companion addresses are adjusted for rebased views when necessary.",
+    "version": "0.1.0",
+    "author": "goncalo",
+    "license": {
+        "name": "MIT"
+    },
+    "minimumbinaryninjaversion": 4570,
+    "platforms": ["Darwin", "Linux", "Windows"],
+    "dependencies": {}
+}
