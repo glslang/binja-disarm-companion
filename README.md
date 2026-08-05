@@ -1,5 +1,7 @@
 # DISARM Companion
 
+[![CI](https://github.com/glslang/binja-disarm-companion/actions/workflows/ci.yml/badge.svg)](https://github.com/glslang/binja-disarm-companion/actions/workflows/ci.yml)
+
 DISARM Companion imports the analysis produced by [DISARM](http://newosxbook.com/tools/disarm.html) into Binary Ninja ARM, Thumb, and AArch64 views.
 
 Generate a companion by applying a matcher file with DISARM:

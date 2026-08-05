@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BINARYNINJADIR: ${{ github.workspace }}/.ci/binaryninja-api/stubs-build
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  checks:
+    name: Rust checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check out Binary Ninja API
+        uses: actions/checkout@v4
+        with:
+          repository: Vector35/binaryninja-api
+          ref: aa25bfcfd36532ec3850558a58444df7727e297b
+          path: .ci/binaryninja-api
+          fetch-depth: 1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes cmake libclang-dev ninja-build
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.91.1
+          components: clippy,rustfmt
+
+      - name: Cache Rust build data
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Binary Ninja link stubs
+        run: |
+          cmake \
+            -S .ci/binaryninja-api/stubs \
+            -B "$BINARYNINJADIR" \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$BINARYNINJADIR"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build release plugin
+        run: cargo build --locked --release
