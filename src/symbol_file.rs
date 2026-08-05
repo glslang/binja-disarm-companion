@@ -1,3 +1,7 @@
+use std::io::{self, BufRead};
+
+const PROGRESS_INTERVAL_LINES: usize = 256;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SymbolKind {
     Function,
@@ -35,23 +39,67 @@ pub(crate) struct ParseReport {
     pub(crate) rejected: usize,
 }
 
+#[derive(Debug)]
+pub(crate) enum ParseReaderError {
+    Io(io::Error),
+    Cancelled,
+}
+
+#[cfg(test)]
 pub(crate) fn parse_symbol_file(input: &str) -> ParseReport {
     let mut report = ParseReport::default();
 
     for line in input.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-
-        if line.contains('|') {
-            parse_companion_record(line, &mut report);
-        } else {
-            parse_nm_record(line, &mut report);
-        }
+        parse_symbol_line(line, &mut report);
     }
 
     report
+}
+
+pub(crate) fn parse_symbol_reader<R: BufRead>(
+    mut reader: R,
+    total_bytes: usize,
+    progress: &dyn Fn(usize, usize) -> Result<(), ()>,
+) -> Result<ParseReport, ParseReaderError> {
+    let mut report = ParseReport::default();
+    let mut line = String::new();
+    let mut bytes_read = 0usize;
+    let mut lines_read = 0usize;
+    let progress_total = total_bytes.max(1);
+
+    loop {
+        if lines_read.is_multiple_of(PROGRESS_INTERVAL_LINES)
+            && progress(bytes_read.min(progress_total), progress_total).is_err()
+        {
+            return Err(ParseReaderError::Cancelled);
+        }
+
+        line.clear();
+        let read = reader.read_line(&mut line).map_err(ParseReaderError::Io)?;
+        if read == 0 {
+            break;
+        }
+
+        bytes_read = bytes_read.saturating_add(read);
+        lines_read += 1;
+        parse_symbol_line(&line, &mut report);
+    }
+
+    progress(progress_total, progress_total).map_err(|()| ParseReaderError::Cancelled)?;
+    Ok(report)
+}
+
+fn parse_symbol_line(line: &str, report: &mut ParseReport) {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        return;
+    }
+
+    if line.contains('|') {
+        parse_companion_record(line, report);
+    } else {
+        parse_nm_record(line, report);
+    }
 }
 
 fn parse_companion_record(line: &str, report: &mut ParseReport) {
@@ -162,7 +210,11 @@ fn is_ignored_nm_kind(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_symbol_file, SymbolKind, SymbolSource};
+    use std::{cell::RefCell, io::Cursor};
+
+    use super::{
+        parse_symbol_file, parse_symbol_reader, ParseReaderError, SymbolKind, SymbolSource,
+    };
 
     #[test]
     fn parses_real_disarm_companion_records() {
@@ -204,5 +256,51 @@ mod tests {
         assert_eq!(report.symbols[0].kind, SymbolKind::Function);
         assert_eq!(report.symbols[1].kind, SymbolKind::Data);
         assert_eq!(report.rejected, 0);
+    }
+
+    #[test]
+    fn parses_a_reader_with_incremental_progress() {
+        let input = "0x1000|first\n2000 T second\n";
+        let updates = RefCell::new(Vec::new());
+
+        let report = parse_symbol_reader(Cursor::new(input), input.len(), &|current, total| {
+            updates.borrow_mut().push((current, total));
+            Ok(())
+        })
+        .expect("reader input should parse");
+
+        assert_eq!(report.symbols.len(), 2);
+        assert_eq!(updates.borrow().first(), Some(&(0, input.len())));
+        assert_eq!(updates.borrow().last(), Some(&(input.len(), input.len())));
+    }
+
+    #[test]
+    fn stops_reader_parsing_when_cancelled() {
+        let input = "0x1000|symbol\n".repeat(300);
+
+        let result = parse_symbol_reader(Cursor::new(&input), input.len(), &|current, _| {
+            if current == 0 {
+                Ok(())
+            } else {
+                Err(())
+            }
+        });
+
+        assert!(matches!(result, Err(ParseReaderError::Cancelled)));
+    }
+
+    #[test]
+    fn preserves_reader_errors() {
+        let input = b"0x1000|valid\n\xff\n";
+
+        let error = parse_symbol_reader(Cursor::new(input), input.len(), &|_, _| Ok(()))
+            .expect_err("invalid UTF-8 should fail");
+
+        match error {
+            ParseReaderError::Io(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            }
+            ParseReaderError::Cancelled => panic!("reader unexpectedly cancelled"),
+        }
     }
 }

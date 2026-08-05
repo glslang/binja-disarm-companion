@@ -1,6 +1,6 @@
 mod symbol_file;
 
-use std::{collections::HashSet, fs, sync::Mutex};
+use std::{collections::HashSet, fs::File, io::BufReader, path::Path, sync::Mutex};
 
 use binaryninja::{
     binary_view::{BinaryView, BinaryViewExt},
@@ -12,10 +12,15 @@ use binaryninja::{
     logger::{bn_log, BnLogLevel, Logger},
     symbol::{SymbolBuilder, SymbolType},
 };
-use symbol_file::{parse_symbol_file, SymbolKind, SymbolRecord};
+#[cfg(test)]
+use symbol_file::parse_symbol_file;
+use symbol_file::{parse_symbol_reader, ParseReaderError, ParseReport, SymbolKind, SymbolRecord};
 
 const LOG_NAME: &str = "DISARM Companion";
 const COMMAND_NAME: &str = "DISARM Companion\\Import Companion...";
+const PROGRESS_TOTAL: usize = 10_000;
+const PARSE_PROGRESS_SPAN: usize = 4_000;
+const IMPORT_PROGRESS_SPAN: usize = PROGRESS_TOTAL - PARSE_PROGRESS_SPAN;
 
 struct ImportCompanionCommand;
 
@@ -26,30 +31,38 @@ impl Command for ImportCompanionCommand {
             return;
         };
 
-        let contents = match fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(error) => {
+        let operation_result = Mutex::new(None);
+        let dialog_result = run_progress_dialog("Importing DISARM companion", true, |progress| {
+            let result = import_symbol_file(view, &path, progress.as_ref());
+            *lock_unpoisoned(&operation_result) = Some(result);
+        });
+
+        let Some(result) = lock_unpoisoned(&operation_result).take() else {
+            report_cancelled(view, "Import cancelled before reading the companion file.");
+            return;
+        };
+        let (parsed, address_mode, mut summary) = match result {
+            ImportOperationResult::Imported {
+                parsed,
+                address_mode,
+                summary,
+            } => (parsed, address_mode, summary),
+            ImportOperationResult::ReadError(error) => {
                 report_error(view, &format!("Could not read {}: {error}", path.display()));
                 return;
             }
+            ImportOperationResult::NoSymbols => {
+                report_error(
+                    view,
+                    "No supported symbols were found. DISARM companion records must use `0xADDRESS|symbol_name`.",
+                );
+                return;
+            }
+            ImportOperationResult::CancelledDuringParsing => {
+                report_cancelled(view, "Import cancelled before applying any entries.");
+                return;
+            }
         };
-
-        let parsed = parse_symbol_file(&contents);
-        if parsed.symbols.is_empty() {
-            report_error(
-                view,
-                "No supported symbols were found. DISARM companion records must use `0xADDRESS|symbol_name`.",
-            );
-            return;
-        }
-
-        let address_mode = choose_address_mode(view, &parsed.symbols);
-        let import_result = Mutex::new(None);
-        let dialog_result = run_progress_dialog("Importing DISARM companion", true, |progress| {
-            let summary = import_symbols(view, &parsed.symbols, address_mode, progress.as_ref());
-            *lock_unpoisoned(&import_result) = Some(summary);
-        });
-        let mut summary = lock_unpoisoned(&import_result).take().unwrap_or_default();
         summary.cancelled |= dialog_result.is_err();
 
         let applied = summary.named_functions + summary.created_functions + summary.data;
@@ -108,6 +121,79 @@ struct ImportSummary {
     duplicates: usize,
     outside_view: usize,
     cancelled: bool,
+}
+
+#[derive(Debug)]
+enum ImportOperationResult {
+    Imported {
+        parsed: ParseReport,
+        address_mode: AddressMode,
+        summary: ImportSummary,
+    },
+    ReadError(std::io::Error),
+    NoSymbols,
+    CancelledDuringParsing,
+}
+
+fn import_symbol_file(
+    view: &BinaryView,
+    path: &Path,
+    progress: &dyn Fn(usize, usize) -> Result<(), ()>,
+) -> ImportOperationResult {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => return ImportOperationResult::ReadError(error),
+    };
+    let total_bytes = file
+        .metadata()
+        .ok()
+        .and_then(|metadata| usize::try_from(metadata.len()).ok())
+        .unwrap_or(usize::MAX);
+    let parsed = match parse_symbol_reader(BufReader::new(file), total_bytes, &|current, total| {
+        report_phase_progress(progress, current, total, 0, PARSE_PROGRESS_SPAN)
+    }) {
+        Ok(parsed) => parsed,
+        Err(ParseReaderError::Io(error)) => return ImportOperationResult::ReadError(error),
+        Err(ParseReaderError::Cancelled) => {
+            return ImportOperationResult::CancelledDuringParsing;
+        }
+    };
+
+    if parsed.symbols.is_empty() {
+        return ImportOperationResult::NoSymbols;
+    }
+
+    let address_mode = choose_address_mode(view, &parsed.symbols);
+    let summary = import_symbols(view, &parsed.symbols, address_mode, &|current, total| {
+        report_phase_progress(
+            progress,
+            current,
+            total,
+            PARSE_PROGRESS_SPAN,
+            IMPORT_PROGRESS_SPAN,
+        )
+    });
+
+    ImportOperationResult::Imported {
+        parsed,
+        address_mode,
+        summary,
+    }
+}
+
+fn report_phase_progress(
+    progress: &dyn Fn(usize, usize) -> Result<(), ()>,
+    current: usize,
+    total: usize,
+    offset: usize,
+    span: usize,
+) -> Result<(), ()> {
+    let phase_progress = if total == 0 {
+        span
+    } else {
+        ((current.min(total) as u128 * span as u128) / total as u128) as usize
+    };
+    progress(offset + phase_progress, PROGRESS_TOTAL)
 }
 
 fn choose_address_mode(view: &BinaryView, records: &[SymbolRecord]) -> AddressMode {
@@ -252,6 +338,16 @@ fn report_error(view: &BinaryView, message: &str) {
         message,
         MessageBoxButtonSet::OKButtonSet,
         MessageBoxIcon::ErrorIcon,
+    );
+}
+
+fn report_cancelled(view: &BinaryView, message: &str) {
+    view_logger(view).log(BnLogLevel::InfoLog, message);
+    show_message_box(
+        LOG_NAME,
+        message,
+        MessageBoxButtonSet::OKButtonSet,
+        MessageBoxIcon::InformationIcon,
     );
 }
 
